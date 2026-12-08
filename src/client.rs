@@ -4,7 +4,7 @@
 //! the lines the caller sends. It speaks no IRC itself — registration, CAP, PING replies and
 //! liveness all belong to the caller.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use rustls::pki_types::ServerName;
@@ -12,18 +12,19 @@ use rustls::{ClientConfig, RootCertStore};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
-use tokio::time;
+use tokio::time::{self, Instant};
 use tokio_rustls::TlsConnector;
 
 use crate::codec::{strip_crlf, Encoding, LineBuffer, MAX_RECEIVE_BUFFER};
 use crate::error::IrcError;
-use crate::ratelimit::RateLimiter;
+use crate::pacing::SendPacer;
 
 /// Covers the TCP connect and the TLS handshake together.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 
-const SEND_LIMIT_MESSAGES: u32 = 50;
-const SEND_LIMIT_WINDOW: Duration = Duration::from_secs(5);
+/// Lines written at once before pacing starts, then one per interval: 50 per 5 s sustained.
+const SEND_BURST: u32 = 50;
+const SEND_INTERVAL: Duration = Duration::from_millis(100);
 
 #[derive(Clone, Debug)]
 pub struct IrcClientOptions {
@@ -39,7 +40,7 @@ impl IrcClientOptions {
             host: host.into(),
             port,
             tls: false,
-            encoding: Encoding::Utf8,
+            encoding: Encoding::UTF_8,
         }
     }
 }
@@ -84,7 +85,8 @@ impl IrcClient {
         )
     }
 
-    /// Lines over the rate limit (50 per 5 s) are dropped.
+    /// Lines are written in order; past a burst of 50 they are paced to 10 per second, and this waits
+    /// while the outgoing queue is full.
     pub async fn send(&self, line: impl Into<String>) -> Result<(), IrcError> {
         self.command(ClientCommand::Send(line.into())).await
     }
@@ -139,9 +141,12 @@ async fn pump(
 ) -> Result<(), IrcError> {
     let mut read_buf = vec![0u8; 8192];
     let mut lines = LineBuffer::default();
-    let mut send_limiter = RateLimiter::new(SEND_LIMIT_MESSAGES, SEND_LIMIT_WINDOW);
+    let mut pacer = SendPacer::new(SEND_BURST, SEND_INTERVAL, Instant::now());
+    // One line waits here for its turn; the rest wait in `commands`, so a flood pushes back on the sender
+    let mut paced_line: Option<String> = None;
 
     loop {
+        let send_at = pacer.ready_at(Instant::now());
         tokio::select! {
             read = stream.read(&mut read_buf) => {
                 let n = read?;
@@ -157,17 +162,19 @@ async fn pump(
                 }
             }
 
-            command = commands.recv() => match command {
-                // Dropped rather than queued, so a flood can't grow memory
-                Some(ClientCommand::Send(line)) => {
-                    if send_limiter.try_acquire() {
-                        write_line(&mut stream, &line).await?;
-                    }
+            () = time::sleep_until(send_at), if paced_line.is_some() => {
+                if let Some(line) = paced_line.take() {
+                    pacer.consume(Instant::now());
+                    write_line(&mut stream, &line, encoding).await?;
                 }
+            }
+
+            command = commands.recv(), if paced_line.is_none() => match command {
+                Some(ClientCommand::Send(line)) => paced_line = Some(line),
                 Some(ClientCommand::Quit(message)) => {
                     let quit = message.map_or_else(|| "QUIT".to_owned(), |text| format!("QUIT :{text}"));
                     // The connection ends either way, so a failed goodbye is not an error
-                    let _ = write_line(&mut stream, &quit).await;
+                    let _ = write_line(&mut stream, &quit, encoding).await;
                     let _ = stream.shutdown().await;
                     return Ok(());
                 }
@@ -177,8 +184,12 @@ async fn pump(
     }
 }
 
-async fn write_line(stream: &mut (impl AsyncWrite + Unpin), line: &str) -> std::io::Result<()> {
-    let mut bytes = strip_crlf(line).into_bytes();
+async fn write_line(
+    stream: &mut (impl AsyncWrite + Unpin),
+    line: &str,
+    encoding: Encoding,
+) -> std::io::Result<()> {
+    let mut bytes = encoding.encode(&strip_crlf(line));
     bytes.extend_from_slice(b"\r\n");
     stream.write_all(&bytes).await?;
     stream.flush().await
@@ -190,17 +201,10 @@ async fn connect_socket(options: &IrcClientOptions) -> Result<Box<dyn IoStream>,
         return Ok(Box::new(tcp));
     }
 
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let config = ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .map_err(|e| IrcError::Tls(e.to_string()))?
-        .with_root_certificates(load_root_store())
-        .with_no_client_auth();
-
     let server_name = ServerName::try_from(options.host.clone())
         .map_err(|e| IrcError::InvalidHostname(format!("{}: {e}", options.host)))?;
 
-    let tls = TlsConnector::from(Arc::new(config))
+    let tls = TlsConnector::from(tls_config().await?)
         .connect(server_name, tcp)
         .await
         .map_err(|e| IrcError::Tls(e.to_string()))?;
@@ -208,17 +212,55 @@ async fn connect_socket(options: &IrcClientOptions) -> Result<Box<dyn IoStream>,
     Ok(Box::new(tls))
 }
 
-fn load_root_store() -> RootCertStore {
-    let mut roots = RootCertStore::empty();
-
-    #[cfg(not(target_os = "android"))]
-    for cert in rustls_native_certs::load_native_certs().certs {
-        let _ = roots.add(cert);
+/// Built once: reading the system trust store is slow blocking I/O. A failure is not cached, so the next
+/// connection tries again.
+async fn tls_config() -> Result<Arc<ClientConfig>, IrcError> {
+    static CONFIG: OnceLock<Arc<ClientConfig>> = OnceLock::new();
+    if let Some(config) = CONFIG.get() {
+        return Ok(config.clone());
     }
+    let built = tokio::task::spawn_blocking(build_tls_config)
+        .await
+        .map_err(|e| IrcError::Tls(e.to_string()))??;
+    Ok(CONFIG.get_or_init(|| built).clone())
+}
 
-    // Android keeps its trust store in the Java KeyStore, which rustls-native-certs can't read
-    #[cfg(target_os = "android")]
+fn build_tls_config() -> Result<Arc<ClientConfig>, IrcError> {
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let config = ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| IrcError::Tls(e.to_string()))?
+        .with_root_certificates(root_store()?)
+        .with_no_client_auth();
+    Ok(Arc::new(config))
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn root_store() -> Result<RootCertStore, IrcError> {
+    let native = rustls_native_certs::load_native_certs();
+    let mut roots = RootCertStore::empty();
+    // A store usually holds a few unreadable entries; only an empty result means TLS cannot work
+    let (added, _ignored) = roots.add_parsable_certificates(native.certs);
+    if added == 0 {
+        return Err(IrcError::NoTrustedRoots(format!("{:?}", native.errors)));
+    }
+    Ok(roots)
+}
+
+/// Mobile trust stores live in the OS keychain/KeyStore, which rustls-native-certs can't read.
+#[cfg(any(target_os = "android", target_os = "ios"))]
+fn root_store() -> Result<RootCertStore, IrcError> {
+    let mut roots = RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    Ok(roots)
+}
 
-    roots
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn root_store_holds_the_system_certificates() {
+        assert!(!root_store().unwrap().is_empty());
+    }
 }

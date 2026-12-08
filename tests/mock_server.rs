@@ -161,51 +161,45 @@ async fn buffer_overflow_drops_connection() {
     server.await.unwrap();
 }
 
-#[tokio::test]
-async fn outbound_rate_limiter_drops_excess() {
-    let (port, listener) = bind_local().await;
-
-    let (count_tx, count_rx) = tokio::sync::oneshot::channel();
-    let server = tokio::spawn(async move {
-        let (sock, _) = listener.accept().await.unwrap();
-        let (rd, _wr) = sock.into_split();
-        let mut reader = BufReader::new(rd);
-        let mut count = 0usize;
-        // Count lines until the client goes idle (the dropped sends never
-        // arrive, so the read stalls and the idle timeout ends the loop).
-        loop {
-            let mut buf = String::new();
-            match timeout(Duration::from_millis(500), reader.read_line(&mut buf)).await {
-                Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break,
-                Ok(Ok(_)) => count += 1,
-            }
+/// Reads lines until the client has been idle for `idle`, returning them in arrival order.
+async fn read_until_idle<R: AsyncBufRead + Unpin>(reader: &mut R, idle: Duration) -> Vec<String> {
+    let mut lines = Vec::new();
+    loop {
+        let mut buf = String::new();
+        match timeout(idle, reader.read_line(&mut buf)).await {
+            Ok(Ok(0)) | Ok(Err(_)) | Err(_) => return lines,
+            Ok(Ok(_)) => lines.push(buf.trim_end_matches(['\r', '\n']).to_owned()),
         }
-        let _ = count_tx.send(count);
-    });
+    }
+}
 
-    // Raw mode (no registration) so the only lines the server sees are the
-    // caller's sends — registration/PING/CAP are not rate-limited.
-    let opts = IrcClientOptions::new("127.0.0.1", port);
-    let (client, mut events) = IrcClient::connect(opts);
+async fn connect_raw(port: u16) -> IrcClient {
+    let (client, mut events) = IrcClient::connect(IrcClientOptions::new("127.0.0.1", port));
     wait_for(
         &mut events,
         |e| matches!(e, IrcEvent::SocketConnected),
         "SocketConnected",
     )
     .await;
+    client
+}
 
-    // 60 sends, well inside one 5 s window: 50 pass, 10 are dropped.
-    for i in 0..60 {
-        client.send(format!("PRIVMSG #c :{i}")).await.unwrap();
+#[tokio::test]
+async fn lines_over_the_burst_are_delayed_in_order_not_dropped() {
+    let (port, listener) = bind_local().await;
+    let server = tokio::spawn(async move {
+        let (sock, _) = listener.accept().await.unwrap();
+        let mut reader = BufReader::new(sock);
+        read_until_idle(&mut reader, Duration::from_secs(2)).await
+    });
+
+    let client = connect_raw(port).await;
+    let sent: Vec<String> = (0..60).map(|i| format!("PRIVMSG #c :{i}")).collect();
+    for line in &sent {
+        client.send(line.clone()).await.unwrap();
     }
 
-    let count = count_rx.await.unwrap();
-    assert_eq!(
-        count, 50,
-        "sliding-window limiter must pass exactly 50 of 60 within the window"
-    );
-
-    server.await.unwrap();
+    assert_eq!(server.await.unwrap(), sent);
 }
 
 #[tokio::test]

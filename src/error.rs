@@ -14,6 +14,9 @@ pub enum IrcError {
     #[error("invalid hostname: {0}")]
     InvalidHostname(String),
 
+    #[error("no trusted root certificates found in the system store: {0}")]
+    NoTrustedRoots(String),
+
     #[error("TLS error: {0}")]
     Tls(String),
 

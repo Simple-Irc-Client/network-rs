@@ -6,7 +6,7 @@
 mod client;
 mod codec;
 pub mod error;
-mod ratelimit;
+mod pacing;
 
 pub use client::{IrcClient, IrcClientOptions, IrcEvent};
 pub use codec::Encoding;
