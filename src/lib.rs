@@ -7,7 +7,12 @@ mod client;
 mod codec;
 pub mod error;
 mod pacing;
+#[cfg(feature = "tauri")]
+pub mod tauri_bridge;
 
 pub use client::{IrcClient, IrcClientOptions, IrcEvent};
 pub use codec::Encoding;
 pub use error::IrcError;
+// At the crate root, beside the macros `#[tauri::command]` exports there, so `generate_handler!` finds both
+#[cfg(feature = "tauri")]
+pub use tauri_bridge::{irc_connect, irc_disconnect, irc_send};
