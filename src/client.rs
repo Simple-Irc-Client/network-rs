@@ -226,6 +226,8 @@ async fn tls_config() -> Result<Arc<ClientConfig>, IrcError> {
 }
 
 fn build_tls_config() -> Result<Arc<ClientConfig>, IrcError> {
+    // rustls deprecates the ring provider in favour of aws-lc-rs; ring is kept for mobile builds.
+    #[allow(deprecated)]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let config = ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
